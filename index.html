@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multilateration</title>
+<style>
+  :root { --paper:#fbfaf6; --surface:#fff; --line:#e4e1d8; --ink:#1c2430; --muted:#5d6673; --sky:#4a9bf0; --sky-deep:#1b5fbf; --sun:#f5b82e; --coral:#f0674f; --leaf:#3fb37f;
+          --sans:Inter, system-ui, sans-serif; --mono:"JetBrains Mono", ui-monospace, monospace; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 var(--sans); color:var(--ink); background:var(--paper); display:flex; flex-wrap:wrap; gap:16px; padding:16px; }
+  main { flex:1 1 520px; min-width:320px; max-width:760px; }
+  aside { flex:0 1 380px; min-width:300px; display:flex; flex-direction:column; gap:12px; }
+  .card { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+  h1 { font-size:18px; margin:0 0 8px; }
+  h2 { font-size:14px; margin:0 0 6px; display:flex; align-items:center; gap:8px; }
+  .explain h2 { font-size:15px; }
+  .explain p { margin:0 0 8px; } .explain p:last-child { margin:0; }
+  a { color:var(--sky-deep); }
+  svg { width:100%; height:auto; background:var(--surface); border:1px solid var(--line); border-radius:8px; touch-action:none; user-select:none; font-family:var(--sans); }
+  .axes { display:grid; grid-template-columns:auto 1fr auto 1fr; gap:6px 8px; align-items:center; }
+  table { border-collapse:collapse; width:100%; }
+  th { text-align:left; font-weight:600; color:var(--muted); font-size:12px; }
+  td, th { padding:2px 4px 2px 0; }
+  input[type=number] { width:100%; min-width:0; padding:3px 4px; border:1px solid var(--muted); border-radius:4px; font:13px var(--mono); color:var(--ink); background:var(--surface); }
+  input.bad { background:var(--coral); }
+  :focus-visible { outline:2px solid var(--sky-deep); outline-offset:1px; }
+  button { font:inherit; color:var(--ink); padding:3px 10px; border:1px solid var(--muted); border-radius:4px; background:var(--surface); cursor:pointer; }
+  button:hover { background:var(--paper); }
+  #result { font:13px var(--mono); background:var(--sky); color:var(--ink); }
+  #err:empty { display:none; } #err { background:var(--coral); color:var(--ink); }
+  .hint { color:var(--muted); margin:8px 0 0; }
+  .sensor, .handle { cursor:grab; } .sensor:active, .handle:active { cursor:grabbing; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Multilateration</h1>
+  <svg id="plot" viewBox="0 0 640 640" role="img" aria-label="Sensor plot. Drag sensors to move them."></svg>
+</main>
+<aside>
+  <section class="card explain">
+    <h2>What is this?</h2>
+    <p>It is how GPS works, flattened onto a sheet of paper. Each <b>sensor</b> knows only how far away the thing you are looking for is, not which direction. One distance means the target sits somewhere on a circle around that sensor. Two sensors give two circles, which cross in two spots. A third sensor breaks the tie.</p>
+    <p>Real measurements are never perfect, so the circles rarely meet at exactly one point. The blue X is the spot that fits all of them best, the point that makes the total error across every sensor smallest.</p>
+    <p><b>If the X sits on none of the circles,</b> no location is exactly the stated distance from every sensor, so the measurements contradict each other. The distance from the X to a circle is how far off that sensor's reading is, and the RMS residual is the typical size of that miss. A residual near zero means the readings agree. A large one means a bad distance, a sensor entered at the wrong position, or noise too big to trust the estimate. One circle missing by far more than the rest points at a single bad reading.</p>
+    <p>Try it: drag a sensor, drag the yellow square on a circle to change its distance, and watch the circles and the X move. Fewer than three sensors leaves the answer ambiguous.</p>
+  </section>
+  <div id="result" class="card" aria-live="polite"></div>
+  <div id="err" class="card" role="alert"></div>
+
+  <section class="card">
+  <h2>Axes</h2>
+  <div class="axes">
+    <label for="xmin">x min</label><input type="number" id="xmin" step="any">
+    <label for="xmax">x max</label><input type="number" id="xmax" step="any">
+    <label for="ymin">y min</label><input type="number" id="ymin" step="any">
+    <label for="ymax">y max</label><input type="number" id="ymax" step="any">
+  </div>
+  </section>
+
+  <section class="card">
+  <h2>Sensors <button id="add" type="button">+ Add</button></h2>
+  <table>
+    <thead><tr><th>#</th><th>x</th><th>y</th><th>distance</th><th></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p class="hint">Drag a sensor on the plot, or type its position. Drag the yellow square on a circle to change its distance. Each dashed circle is the measured distance from its sensor.</p>
+  </section>
+</aside>
+
+<script src="multilateration.js"></script>
+<script>
+const NS = "http://www.w3.org/2000/svg";
+const L = 60, T = 20, W = 560, H = 560; // plot area inside the 640x640 viewBox
+const $ = (id) => document.getElementById(id);
+const svg = $("plot");
+const state = {
+  axes: { xmin: -2, xmax: 12, ymin: -2, ymax: 12 },
+  sensors: [[0, 0, 6], [0, 10, 6.151], [10, 0, 8], [10, 10, 8]].map(([x, y, d]) => ({ x, y, d })), // example.R
+};
+
+const axesValid = () => state.axes.xmax > state.axes.xmin && state.axes.ymax > state.axes.ymin;
+const sx = () => W / (state.axes.xmax - state.axes.xmin);
+const sy = () => H / (state.axes.ymax - state.axes.ymin);
+const px = (x) => L + (x - state.axes.xmin) * sx();
+const py = (y) => T + H - (y - state.axes.ymin) * sy();
+
+function ticks(lo, hi) {
+  const raw = (hi - lo) / 8, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) out.push(+v.toPrecision(12));
+  return out;
+}
+
+function el(tag, attrs, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  svg.appendChild(e);
+  return e;
+}
+
+function render() {
+  svg.replaceChildren();
+  if (!axesValid()) { el("text", { x: 320, y: 320, "text-anchor": "middle", fill: "#1c2430" }, "Axis max must be greater than min"); return; }
+  const { xmin, xmax, ymin, ymax } = state.axes;
+  const clip = el("clipPath", { id: "clip" });
+  const r = document.createElementNS(NS, "rect");
+  for (const [k, v] of Object.entries({ x: L, y: T, width: W, height: H })) r.setAttribute(k, v);
+  clip.appendChild(r);
+
+  for (const v of ticks(xmin, xmax)) {
+    el("line", { x1: px(v), x2: px(v), y1: T, y2: T + H, stroke: "#e4e1d8" });
+    el("text", { x: px(v), y: T + H + 16, "text-anchor": "middle", "font-size": 11, fill: "#5d6673" }, v);
+  }
+  for (const v of ticks(ymin, ymax)) {
+    el("line", { x1: L, x2: L + W, y1: py(v), y2: py(v), stroke: "#e4e1d8" });
+    el("text", { x: L - 6, y: py(v) + 4, "text-anchor": "end", "font-size": 11, fill: "#5d6673" }, v);
+  }
+  el("rect", { x: L, y: T, width: W, height: H, fill: "none", stroke: "#5d6673" });
+  el("text", { x: L + W / 2, y: 636, "text-anchor": "middle", "font-size": 12 }, "X");
+  el("text", { x: 14, y: T + H / 2, "text-anchor": "middle", "font-size": 12, transform: `rotate(-90 14 ${T + H / 2})` }, "Y");
+
+  const est = solve();
+  const g = el("g", { "clip-path": "url(#clip)" });
+  const add = (tag, attrs, text) => { const e = el(tag, attrs, text); g.appendChild(e); return e; };
+  state.sensors.forEach((s, i) => {
+    if (s.d >= 0) add("ellipse", { cx: px(s.x), cy: py(s.y), rx: s.d * sx(), ry: s.d * sy(), fill: "none", stroke: "#f0674f", "stroke-width": 1.5, "stroke-dasharray": "6 4" });
+  });
+  state.sensors.forEach((s, i) => {
+    const grp = add("g", { class: "sensor", tabindex: 0, role: "img", "aria-label": `Sensor ${i + 1} at ${s.x}, ${s.y}` });
+    for (const e of [el("circle", { cx: px(s.x), cy: py(s.y), r: 14, fill: "transparent" }),
+                     el("circle", { cx: px(s.x), cy: py(s.y), r: 6, fill: "#f0674f", stroke: "#1c2430", "stroke-width": 1.5 }),
+                     el("text", { x: px(s.x) + 9, y: py(s.y) - 9, "font-size": 12, "font-weight": 600, fill: "#1c2430" }, i + 1)]) grp.appendChild(e);
+    grp.addEventListener("pointerdown", (ev) => startDrag(ev, i, "move"));
+  });
+
+  state.sensors.forEach((s, i) => {
+    if (!(s.d >= 0)) return;
+    let a = Math.PI / 2; // default: straight up when there is no estimate or it sits on the sensor
+    if (est && Math.hypot(s.x - est.position[0], s.y - est.position[1]) > 1e-9) a = Math.atan2(s.y - est.position[1], s.x - est.position[0]);
+    if (drag && drag.i === i && drag.kind === "radius") a = drag.angle;
+    else {
+      // slide along the circle from the opposite point to the nearest angle that lies inside the axes
+      const inView = (t) => { const x = s.x + s.d * Math.cos(t), y = s.y + s.d * Math.sin(t); return x >= xmin && x <= xmax && y >= ymin && y <= ymax; };
+      const k = [...Array(37).keys()].flatMap((n) => [n, -n]).find((n) => inView(a + n * Math.PI / 36));
+      if (k === undefined) return;
+      a += k * Math.PI / 36;
+    }
+    const hx = px(s.x + s.d * Math.cos(a)), hy = py(s.y + s.d * Math.sin(a));
+    const h = add("g", { class: "handle", tabindex: 0, role: "img", "aria-label": `Drag to change sensor ${i + 1} distance` });
+    for (const e of [el("circle", { cx: hx, cy: hy, r: 14, fill: "transparent" }),
+                     el("rect", { x: hx - 5, y: hy - 5, width: 10, height: 10, fill: "#f5b82e", stroke: "#1c2430", "stroke-width": 1.5 })]) h.appendChild(e);
+    h.addEventListener("pointerdown", (ev) => startDrag(ev, i, "radius"));
+  });
+
+  if (est) {
+    const [ex, ey] = est.position;
+    add("path", { d: `M${px(ex) - 7} ${py(ey) - 7}L${px(ex) + 7} ${py(ey) + 7}M${px(ex) - 7} ${py(ey) + 7}L${px(ex) + 7} ${py(ey) - 7}`, stroke: "#1b5fbf", "stroke-width": 3 });
+  }
+}
+
+function solve() {
+  const err = $("err"), res = $("result");
+  const bad = state.sensors.some((s) => ![s.x, s.y, s.d].every(Number.isFinite));
+  err.textContent = ""; res.textContent = "";
+  if (bad) { err.textContent = "Every sensor needs numeric x, y and distance."; return null; }
+  try {
+    const r = multilaterate(state.sensors.map((s) => s.d), state.sensors.map((s) => [s.x, s.y]));
+    res.textContent = `Estimate: x = ${r.position[0].toFixed(4)}, y = ${r.position[1].toFixed(4)}   (RMS residual ${Math.sqrt(r.rss / state.sensors.length).toFixed(4)})`;
+    return r;
+  } catch (e) { err.textContent = e.message; return null; }
+}
+
+let drag = null;
+function startDrag(ev, i, kind) { drag = { i, kind }; svg.setPointerCapture(ev.pointerId); ev.preventDefault(); }
+svg.addEventListener("pointermove", (ev) => {
+  if (drag === null || !axesValid()) return;
+  const m = svg.getScreenCTM().inverse(), p = new DOMPoint(ev.clientX, ev.clientY).matrixTransform(m);
+  const { xmin, xmax, ymin, ymax } = state.axes;
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const s = state.sensors[drag.i];
+  const dx = xmin + (p.x - L) / sx(), dy = ymin + (T + H - p.y) / sy();
+  if (drag.kind === "radius") {
+    s.d = +Math.hypot(dx - s.x, dy - s.y).toFixed(3);
+    drag.angle = Math.atan2(dy - s.y, dx - s.x);
+  } else {
+    s.x = +clamp(dx, xmin, xmax).toFixed(3);
+    s.y = +clamp(dy, ymin, ymax).toFixed(3);
+  }
+  syncRows(); render();
+});
+svg.addEventListener("pointerup", () => { drag = null; });
+svg.addEventListener("pointercancel", () => { drag = null; });
+
+function numInput(value, onInput, label) {
+  const i = Object.assign(document.createElement("input"), { type: "number", value, step: "any" });
+  i.setAttribute("aria-label", label);
+  i.addEventListener("input", () => { onInput(i.valueAsNumber); i.classList.toggle("bad", !Number.isFinite(i.valueAsNumber)); render(); });
+  return i;
+}
+
+function buildRows() {
+  const rows = $("rows");
+  rows.replaceChildren();
+  state.sensors.forEach((s, i) => {
+    const tr = rows.insertRow();
+    tr.insertCell().textContent = i + 1;
+    for (const k of ["x", "y", "d"]) {
+      const inp = numInput(s[k], (v) => { s[k] = v; }, `Sensor ${i + 1} ${k === "d" ? "distance" : k}`);
+      inp.dataset.k = k;
+      tr.insertCell().appendChild(inp);
+    }
+    const del = Object.assign(document.createElement("button"), { type: "button", textContent: "✕", title: "Remove sensor" });
+    del.setAttribute("aria-label", `Remove sensor ${i + 1}`);
+    del.onclick = () => { state.sensors.splice(i, 1); buildRows(); render(); };
+    tr.insertCell().appendChild(del);
+  });
+}
+
+function syncRows() {
+  [...$("rows").rows].forEach((tr, i) => tr.querySelectorAll("input").forEach((inp) => { inp.value = state.sensors[i][inp.dataset.k]; }));
+}
+
+for (const k of ["xmin", "xmax", "ymin", "ymax"]) {
+  const inp = $(k);
+  inp.value = state.axes[k];
+  inp.addEventListener("input", () => {
+    state.axes[k] = inp.valueAsNumber;
+    const ok = Number.isFinite(inp.valueAsNumber);
+    inp.classList.toggle("bad", !ok);
+    if (ok) render();
+  });
+}
+$("add").onclick = () => {
+  const { xmin, xmax, ymin, ymax } = state.axes;
+  state.sensors.push({ x: +((xmin + xmax) / 2).toFixed(3), y: +((ymin + ymax) / 2).toFixed(3), d: 1 });
+  buildRows(); render();
+};
+
+buildRows(); render();
+</script>
+</body>
+</html>

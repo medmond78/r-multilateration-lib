@@ -3,6 +3,10 @@
 ## Overview
 The `r-multilateration-lib` is a set of R scripts designed for multilateration calculations. It provides functions to determine the position of a point based on distances from known reference points.
 
+## Interactive Web App
+
+Open `index.html` in a browser. Drag sensors on the plot or type their x, y and measured distance. Edit the axis ranges directly. The estimate updates live. `multilateration.js` is a JS port of `multilaterate()` (checked against the R result in `test.js`; run `node test.js`).
+
 ## Usage Example
 
 See `example.R` for a demonstration:
